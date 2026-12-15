@@ -1,0 +1,17 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.tgz
+*.zip
+.env
+.env.*
+tmp/
+dist/
+coverage/
+*.local
+.vscode/
+.idea/
+*.lock
+trees.json

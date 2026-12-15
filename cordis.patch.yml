@@ -1,0 +1,5 @@
+- insert:
+    - id: wayfinder
+      name: dsh-wayfinder
+      config:
+        dataFile: !!js dshHomePath('wayfinder/trees.json')

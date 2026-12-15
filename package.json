@@ -1,0 +1,55 @@
+{
+  "name": "dsh-wayfinder",
+  "version": "1.0.0",
+  "description": "方向树 · 为 DeepSeek Harness 提供有轮次上限的自主推进和可回访的会话分支",
+  "homepage": "https://github.com/James25619/dsh-wayfinder",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/James25619/dsh-wayfinder.git"
+  },
+  "bugs": {
+    "url": "https://github.com/James25619/dsh-wayfinder/issues"
+  },
+  "keywords": ["dsh", "deepseek-harness", "agent", "conversation-tree", "plugin"],
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "install.mjs",
+    "build.mjs",
+    "src",
+    "test",
+    "docs",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ],
+      "immediately": false
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.js",
+    "check": "node --check index.js && node --check client.js && node --check install.mjs && node --test test/*.test.js"
+  }
+}
