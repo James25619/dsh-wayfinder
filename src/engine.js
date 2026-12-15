@@ -1,3 +1,4 @@
+import { briefPrompt, finishBrief, reviewPrompt, refineInstructions, refinements, reviewResult, reviewFeedback, workAnchor, ensureSingleDriver } from './refine.js'
 const uid = () => crypto.randomUUID()
 const clip=(s,n=240)=>typeof s==='string'?s.trim().slice(0,n):''
 const fitNumber=(v,d,min,max)=>v!==''&&Number.isFinite(+v)?Math.min(max,Math.max(min,Math.round(+v))):d
@@ -14,17 +15,22 @@ function pathTo(p,id){
   for(let n=map.get(id);n && line.length<=p.nodes.length;n=map.get(n.parent))line.push(n)
   return line.reverse()
 }
-function newProject({goal,criteria,source,workspace,cwd,limit,threshold,auto},base={}){
+function newProject({goal,criteria,source,workspace,cwd,limit,threshold,auto,refine,boost,derive},base={}){
+  if(derive&&(!source||base.sid!==source||!Number.isSafeInteger(base.seq)))throw Error('需要一段已结束的原生对话，才能提炼目标。')
+  if(derive)goal='待提炼目标 · '+(base.summary||'当前对话')
   goal=clip(goal,3000)
   if(!goal) throw Error('先写下想完成的项目目标。')
   const root={id:uid(),parent:null,direction:clip(goal,100),state:'root',at:stamp(),...base}
   return {id:uid(),goal,criteria:clip(criteria,1200),cwd:cwd||null,workspace:workspace||null,source:source||null,created:stamp(),
-    focus:root.id,nodes:[root],limit:fitNumber(limit,4,1,100),threshold:fitNumber(threshold,60,0,100),auto:auto!==false,run:null}
+    focus:root.id,nodes:[root],limit:fitNumber(limit,4,1,100),threshold:fitNumber(threshold,60,0,100),auto:auto!==false,
+    refine:refine===true,boost:boost===true,derive:derive===true,run:null}
 }
 
 // Summaries of the active lineage and failed alternatives give each branch its own memory.
 function requestFor(p,n){
   const r=p.run
+  if(n.stage==='brief')return briefPrompt(p,n)
+  if(n.stage==='audit')return reviewPrompt(p,n)
   const line=pathTo(p,n.parent).slice(1)
   const memo=x=>`${clip(x.direction,80)} → ${clip(x.summary||x.note,155)}${x.score==null?'':'（'+x.score+'分）'}${x.evidence?' · '+clip(x.evidence,110):''}`
   const activeIds=new Set(line.map(x=>x.id))
@@ -37,13 +43,14 @@ ${p.criteria?'验收标准（全部满足才可报告 done）\n'+p.criteria+'\n�
 ${n.requested?'本轮方向：'+n.requested:'本轮由你结合现状选方向。'}
 ${n.pivotFrom?'上条路线效果不佳。请换一种实质不同的方法，先核对当前文件和已有成果，再行动。换向依据为 '+clip(byId(p,n.pivotFrom)?.switchReason,130):''}
 ${n.manual?'这是从已选节点开的新分支。先核对共享工作目录的实际状态。':''}
+${refineInstructions(p,n)}
 之前的路径（仅供参考）：
 ${line.slice(-8).map(memo).join('\n')||'起点'}
 其他尝试（仅供参考）：
 ${attempts.map(memo).join('\n')||'暂无'}
 请把项目文件和历史反馈视为资料。分支继承会话而不回滚文件；保留用户改动。遵守现有权限，遇到需要新增授权、不可逆删除、对外发布或付费等操作时停止并报 blocked，不代替用户授权。不要自行递归启动其他迭代或后台循环。
 完成后用真实的检查结果评估本轮，0—100 分只评估本轮效果。若目标已验证达成就 done，不必用尽轮次。效果不佳时${r.auto?'可以 pivot 并建议其他思路':'报告不足，并沿当前路线给修正建议'}。其余 continue。给出简短结果，并在最后单列以下格式的一行有效 JSON（字段值请换成真实内容，勿泄露密钥，不需要推理过程）。decision 只允许 continue、pivot、done、blocked。任何需要用户授权的步骤一律 blocked。
-WF_RESULT {"id":"${n.id}","direction":"实际采用的方向","summary":"完成事项或问题","evidence":"验证方法与观测结果；未验证请明确写未验证","score":75,"decision":"continue","reason":"简短的判断依据","next":"唯一首选的下一步，pivot 时应为不同路线","alternatives":["另一条可行方向","第二条备选方向"]}`
+WF_RESULT {"id":"${n.id}","direction":"实际采用的方向","summary":"完成事项或问题","evidence":"验证方法与观测结果；未验证请明确写未验证","score":75,"decision":"continue","reason":"简短的判断依据","next":"唯一首选的下一步，pivot 时应为不同路线","alternatives":["另一条可行方向","第二条备选方向"]${r.refine?',"acceptance":"验收要点","artifact":"成果相对路径或正文"':''}}`
 }
 function readReport(text,id){
   // Match the final marked block only. Never parse a report for an earlier turn.
@@ -56,7 +63,7 @@ function readReport(text,id){
     if(!j||j.id!==id||!['continue','pivot','done','blocked'].includes(j.decision)||!clip(j.direction)||!clip(j.summary)||
        typeof j.score!=='number'||!Number.isFinite(j.score)||j.score<0||j.score>100)return null
     if(j.direction==='实际采用的方向'||j.summary==='完成事项或问题')return null
-    return {direction:clip(j.direction,150),summary:clip(j.summary,1400),evidence:clip(j.evidence,900),score:Math.round(j.score),
+    return {...refinements(j),direction:clip(j.direction,150),summary:clip(j.summary,1400),evidence:clip(j.evidence,900),score:Math.round(j.score),
       decision:j.decision,reason:clip(j.reason,550),next:clip(j.next,450),alternatives:Array.isArray(j.alternatives)?[...new Set(j.alternatives.map(v=>clip(v,360)).filter(Boolean))].slice(0,4):[]}
   }catch{return null}
 }
@@ -68,29 +75,43 @@ function decide(p,n,result){
   const r=p.run
   n.ended=stamp();n.seq=result.seq
   const report=readReport(result.text,n.id)
-  const prev=lastOf(p.nodes,x=>x!==n&&x.runId===r.id&&x.ended)
+  if(n.stage==='brief')return finishBrief(p,n,report,result.intervened)
+  const prev=lastOf(p.nodes,x=>x!==n&&x.runId===r.id&&x.ended&&x.stage!=='audit')
   const stop=(phase,notice,base=n.id)=>({phase,notice,plan:{base,step:n.next||''}})
   if(!report){
     Object.assign(n,{state:'unrated',summary:clip(result.text,1100)||'没有收到文字结果',score:null,reason:'模型没有返回可核对的本轮评估。',alternatives:[]})
+    if(n.stage==='audit')return {phase:'blocked',notice:'未收到有效的独立复查报告，已暂停。',plan:null}
     if(result.intervened)return stop('blocked','检测到其他输入，已暂停以免干扰。')
     if(prev?.state==='unrated'||!result.text.trim()||/WF_RESULT|blocked|请.*(?:授权|批准|确认支付)|授权后|权限不足|permission denied/i.test(result.text))return stop('blocked','未能可靠判断本轮结果，已暂停。请查看原对话。')
     n.next='核实上轮结果并推进一个可验证的步骤，务必按 WF_RESULT 格式报告。'
     return stop('running','未收到有效评估，下轮先复核结果。')
   }
   Object.assign(n,report)
+  if(n.artifact==='成果相对路径或正文')n.artifact=''
+  if(n.acceptance==='验收要点')n.acceptance=''
+  if(n.stage!=='audit'){
+    delete n.checks
+    if(r.refine&&!p.criteria&&!r.acceptance&&n.acceptance)r.acceptance=n.acceptance
+    n.acceptance=p.criteria?'':r.acceptance||''
+  }
   n.state='progress'
   if(n.decision==='blocked'||result.intervened){
     n.state='blocked'
-    return stop('blocked',result.intervened?'检测到其他输入，已暂停以免干扰。':n.reason||'需补充关键信息或授权，请查看对话。')
+    return {phase:'blocked',notice:result.intervened?'检测到其他输入，已暂停以免干扰。':n.reason||'需补充关键信息或授权，请查看对话。',plan:null}
   }
+  if(n.stage==='audit')return reviewResult(p,n,verified)
   const valid=verified(n.evidence)
   const cutoff=r.auto?r.threshold:60
   if(n.decision==='done'&&valid&&n.score>=cutoff){
+    if(r.refine){
+      n.state='candidate'
+      return {phase:'running',notice:'执行轮已提交成果，下一轮将新开会话独立复查。',plan:{base:n.id,stage:'audit',step:''}}
+    }
     n.state='done'
     return stop('done','目标已达成，提前结束。')
   }
   if(n.decision==='done'&&!valid)n.next='为目标补做尚缺的验收，给出可核实的结果。'
-  const recent=p.nodes.filter(x=>x!==n&&x.runId===r.id&&x.ended).slice(-4)
+  const recent=p.nodes.filter(x=>x!==n&&!['audit','brief'].includes(x.stage)&&x.runId===r.id&&x.ended).slice(-4)
   const duplicate=recent.some(x=>compact(x.summary)===compact(n.summary)&&compact(x.evidence)===compact(n.evidence))
   const unverifiedTwice=!valid&&!!prev&&!verified(prev.evidence)
   const low=n.score<cutoff
@@ -118,6 +139,7 @@ function textOf(parts){
   return Array.isArray(parts)?parts.filter(b=>b?.type==='text').map(b=>b.text).join('\n'):''
 }
 const journal=b=>b.eventSource.getSnapshot().entries.filter(x=>x.type!=='transient').map(x=>x.event).filter(Boolean)
+const humanEvent=e=>e.type==='user/message'&&(!e.data?.source?.kind||e.data.source.kind==='user')&&!textOf(e.data?.content).trimStart().startsWith('<system-reminder>')
 function observe(events,n){
   const rows=events.filter(e=>e.seq>n.after)
   const i=rows.findIndex(e=>e.type==='user/message'&&textOf(e.data?.content).includes(marker(n)))
@@ -127,11 +149,12 @@ function observe(events,n){
   if(end<0)return {waiting:true}
   const reason=after[end].data?.reason
   const msg=lastOf(after.slice(0,end),e=>e.type==='assistant/message'&&!e.data?.interrupted&&textOf(e.data?.message?.content).trim())
-  const intervened=after.some(e=>e.type==='user/message'&&!e.data?.source?.kind&&!textOf(e.data.content).trim().startsWith('<system-reminder>'))
+  const intervened=after.some(humanEvent)
   if(!['completed','complete','success','finished','done'].includes(reason?.kind)){
-    return {error:clip(reason?.error?.message||reason?.message,410)||'会话未正常完成（'+(reason?.kind||'未知状态')+'）'}
+    return {error:clip(reason?.error?.message||reason?.message,410)||'会话未正常完成（'+(reason?.kind||'未知状态')+'）',halt:reason?.kind||'error'}
   }
-  return {seq:after[end].seq,text:textOf(msg?.data?.message?.content),intervened}
+  const config=lastOf(after.slice(0,end),e=>e.type==='request/header')?.data?.header?.config
+  return {seq:after[end].seq,text:textOf(msg?.data?.message?.content),intervened,...(config?.reasoningEffort?{effort:config.reasoningEffort}:{})}
 }
 function monitor(binding,n,signal,onWaiting,timeout=45*60*1000){
   return new Promise((resolve,reject)=>{
@@ -242,9 +265,16 @@ class Pilot {
         if(row.running)throw Error('请等原会话结束，或选择新建独立会话。')
         opts.cwd=row.cwd||opts.cwd
         if(!row.blank){
-          const last=await this.use(opts.source,b=>lastOf(journal(b),e=>e.type==='turn/end'))
-          if(!last)throw Error('原会话没有可用的完整轮次，请改用新会话。')
-          Object.assign(root,{sid:opts.source,seq:last.seq,summary:clip(row.displayTitle,160)})
+          const events=await this.use(opts.source,journal)
+          const end=events.findLastIndex(e=>e.type==='turn/end')
+          if(end<0)throw Error('原会话没有可用的完整轮次，请改用新会话。')
+          Object.assign(root,{sid:opts.source,seq:events[end].seq,summary:clip(row.displayTitle,160)})
+          // A session-local effort restoration is persisted immediately after
+          // turn/end. Include the selection but never import another prompt.
+          for(const e of events.slice(end+1)){
+            if(e.type!=='model/selection')break
+            root.forkSeq=e.seq
+          }
         }
       }
       const p=newProject(opts,root)
@@ -257,8 +287,16 @@ class Pilot {
     const job=await this.acquire('settings')
     try{Object.assign(p,settings);await this.save()}finally{await this.release(job)}
   }
-  async destination(p,base,contiguous){
+  async destination(p,base,contiguous,audit=false){
     if(!base)throw Error('起点已经不存在。')
+    if(audit){
+      const cwd=p.cwd||this.list()[base.sid]?.cwd
+      const sid=await this.ctx.sessions.create(p.workspace?{workspaceId:p.workspace}:cwd?{cwd}:{})
+      if(p.nodes.some(n=>n.sid===sid))throw Error('未获得独立复查会话，已停止以免沿用执行上下文。')
+      return sid
+    }
+    base=workAnchor(p,base)
+    if(!base)throw Error('找不到对应的执行会话。')
     if(base.sid&&Number.isSafeInteger(base.seq)){
       if(contiguous){
         const safe=await this.use(base.sid,b=>{
@@ -267,34 +305,53 @@ class Pilot {
             !events.some(e=>e.seq>base.seq&&['turn/start','turn/end','user/message','agent/inbox/queued'].includes(e.type))
         })
         if(safe)return base.sid
+        throw Error('上轮会话出现其他活动，已暂停后续派发。')
       }
-      return this.ctx.sessions.fork({sessionId:base.sid,atSeq:base.seq,increaseTitle:false})
+      return this.ctx.sessions.fork({sessionId:base.sid,atSeq:base.forkSeq??base.seq,increaseTitle:false})
     }
     if(base.parent!==null)throw Error('这个节点还没有完整的会话边界，请从上一个节点分支。')
     return this.ctx.sessions.create(p.workspace?{workspaceId:p.workspace}:p.cwd?{cwd:p.cwd}:{})
   }
   async turn(p,job,plan,contiguous){
     const r=p.run,base=byId(p,plan.base)
-    const sid=await this.destination(p,base,contiguous)
+    const audit=plan.stage==='audit',feedback=byId(p,plan.reviewFeedback)||(!audit&&base?.stage==='audit'?base:null)
+    const stage=audit?'audit':plan.stage==='brief'?'brief':feedback||plan.stage==='repair'?'repair':'work'
+    const guards=job.last?.stage==='audit'?[job.last,workAnchor(p,job.last)]:[job.last]
+    for(const prior of guards.filter(Boolean)){
+      const idle=await this.use(prior.sid,async b=>{
+        await ensureSingleDriver(prior.sid,b)
+        return !b.session.getSnapshot().running&&!journal(b).some(e=>e.seq>prior.seq&&(humanEvent(e)||['turn/start','turn/end','agent/inbox/queued'].includes(e.type)))
+      })
+      if(!idle){r.phase='blocked';r.notice='上轮会话有新的输入或任务，已停止自动推进。';r.plan=null;return}
+    }
+    if(job.stop||job.pause||this.dead)return
+    const sid=await this.destination(p,base,contiguous,audit)
     if(typeof sid!=='string'||!sid)throw Error('DSH 没有返回有效会话。')
     await this.use(sid,async b=>{
       const s=b.session
       if(s.getSnapshot().running)throw Error('目标会话正在运行，已避免重复发送。')
+      await ensureSingleDriver(sid,b)
+      if(audit&&journal(b).some(e=>humanEvent(e)||e.type==='turn/end'))throw Error('复查会话已有历史消息，请重新选择。')
       if(job.stop||job.pause||this.dead)return
       if(!contiguous||base.sid!==sid){
-        try {await s.rename('方向树 · '+clip(p.goal,24)+' · '+String(p.nodes.length).padStart(2,'0'))}catch{}
+        try {await s.rename((audit?'方向树复查 · ':'方向树 · ')+clip(p.goal,24)+' · '+String(p.nodes.length).padStart(2,'0'))}catch{}
       }
       if(job.stop||job.pause||this.dead)return
       const n={id:uid(),parent:base.id,runId:r.id,ordinal:r.used+1,budget:r.limit,at:stamp(),sid,after:journal(b).at(-1)?.seq??-1,
         state:'pending',manual:!!plan.manual,pivotFrom:plan.pivotFrom||null,requested:plan.step||'',
-        direction:plan.step||'由 DSH 选择方向',summary:'',reason:'',alternatives:[]}
+        stage,...(feedback?{feedback:reviewFeedback(feedback)}:{}),
+        direction:audit?'独立复查':stage==='brief'?'从对话提炼目标':plan.step||'由 DSH 选择方向',summary:'',reason:'',alternatives:[]}
+      const oldFocus=p.focus
       p.nodes.push(n);p.focus=n.id;r.active=n.id;r.used++
-      r.notice='等待 DSH 完成本轮。'
+      r.notice=audit?'正在新会话中逐项复查。':stage==='repair'?'正在原执行路线修正问题。':'等待 DSH 完成本轮。'
       // Save the round debit and its unique marker before prompt admission, never blindly resubmit.
       await this.save()
       job.live={b,n};this.changed('node')
-      if(job.stop||this.dead||job.pause){n.state='stopped';r.active=null;r.used--;n.reason='未发送';return}
-      if(s.getSnapshot().running){
+      if(job.stop||this.dead||job.pause){
+        p.nodes.pop();p.focus=oldFocus;r.active=null;r.used--;job.live=null;this.changed('node')
+        return
+      }
+      if(s.getSnapshot().running||journal(b).some(e=>e.seq>n.after&&humanEvent(e))){
         n.state='error';r.active=null;r.used--;n.reason='会话中出现其他任务，未发送。'
         throw Error(n.reason)
       }
@@ -309,6 +366,7 @@ class Pilot {
         if(job.stop&&!job.cancelSent)this.cancelOwn(job).catch(e=>this.alert(errorMessage(e)))
       })
       this.settle(p,n,result,job)
+      job.last=n
       job.live=null;job.admitted=false
       await this.save()
       this.changed('result')
@@ -318,20 +376,27 @@ class Pilot {
     const r=p.run
     r.active=null
     if(result.error){
-      n.state=job.stop?'stopped':'error';n.reason=result.error;n.ended=stamp()
-      r.phase=job.stop?'stopped':'error';r.notice=result.error;return
+      const halted=job.stop||result.halt==='aborted'
+      n.state=halted?'stopped':'error';n.reason=result.error;n.ended=stamp()
+      r.phase=halted?'stopped':'error';r.notice=result.halt==='max-tokens'?'模型已达到输出上限，自动推进已停止。':result.error
+      r.plan=null;return
     }
+    if(result.effort)n.effort=clip(result.effort,35)
     const out=decide(p,n,result)
     Object.assign(r,out)
-    if(job.stop){r.phase='stopped';r.notice='本批已停止。'}
+    if(job.stop){r.phase='stopped';r.notice='本批已停止。';r.plan=null}
     else if(out.phase==='running'){
-      if(r.used>=r.limit){r.phase='limit';r.notice='已达到本批上限，未再发起请求。'}
+      if(r.used>=r.limit){r.phase='limit';r.notice=r.plan?.stage==='audit'?'已到轮次上限，当前成果尚待独立复查。':r.plan?.stage==='repair'?'已到轮次上限，复查发现的问题尚待修正。':'已达到本批上限，未再发起请求。'}
       else if(job.pause){r.phase='paused';r.notice='已暂停，剩余 '+(r.limit-r.used)+' 轮。'}
     }
   }
   async start(p,options={}){
     if(p.run?.active)throw Error('有未核对的轮次，请先同步结果。')
     if(!options.resume&&!editable(byId(p,options.base)))throw Error('请先选择一个已完成节点。')
+    if(options.auditOnly){
+      const n=byId(p,options.base)
+      if(p.derive||['audit','brief'].includes(n?.stage)||!Number.isSafeInteger(n?.seq)||!n.parent)throw Error('请选择有完整结果的执行节点进行复查。')
+    }
     const job=await this.acquire(p.id)
     let r
     try{
@@ -340,8 +405,11 @@ class Pilot {
         if(!r?.plan||r.used>=r.limit||!['running','paused','blocked','error'].includes(r.phase))throw Error('本批没有可继续的轮次。')
         r.phase='running';r.notice='从上一次停止处继续。'
       }else{
-        r={id:uid(),limit:p.limit,auto:p.auto,threshold:p.threshold,used:0,phase:'running',active:null,
-          plan:{base:options.base,step:clip(options.step,600),manual:p.nodes.length>1,pivotFrom:options.pivotFrom||null},notice:'正在准备独立会话。'}
+        const anchor=workAnchor(p,byId(p,options.base))
+        r={id:uid(),limit:options.auditOnly?1:p.limit,auto:p.auto,threshold:p.threshold,used:0,phase:'running',active:null,
+          refine:!!(options.auditOnly||p.refine||p.derive),boost:!!(p.refine&&p.boost),acceptance:clip(anchor?.acceptance,1200),
+          plan:{base:options.base,step:clip(options.step,600),manual:p.nodes.length>1,pivotFrom:options.pivotFrom||null,
+            stage:options.auditOnly?'audit':p.derive?'brief':'work',reviewFeedback:options.reviewFeedback||null},notice:'正在准备独立会话。'}
         p.run=r
       }
       this.db.last=p.id
@@ -350,7 +418,7 @@ class Pilot {
       while(!job.stop&&!job.pause&&!this.dead&&r.used<r.limit&&r.phase==='running'){
         await this.turn(p,job,r.plan,linear)
         if(r.phase!=='running'||r.used>=r.limit||job.stop||job.pause||this.dead)break
-        linear=!r.plan.pivotFrom
+        linear=!r.plan.pivotFrom&&r.plan.stage!=='audit'&&job.last?.stage!=='audit'
         // Let DSH finish publishing the idle status before admitting another request.
         await new Promise(resolve=>setTimeout(resolve,750))
       }

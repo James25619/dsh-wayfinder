@@ -1,4 +1,5 @@
 import { Pilot, diskBridge, rootOf, fitNumber, clip, byId, editable, pathTo, errorMessage } from './engine.js'
+import { stageLabel } from './refine.js'
 import { diagram, traceMarkdown, findNodes } from './trace.js'
 const glyphs={
  search:'M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0',prev:'M6 15l6-6 6 6',paper:'M5 3h10l4 4v14H5zM8 11h8M8 15h7M14 3v5h5',
@@ -34,8 +35,44 @@ const art=`<div class="intro"><svg viewBox="0 0 440 218" aria-hidden="true"><g f
   <circle cx="379" cy="108" r="30" fill="var(--mint)"/><circle cx="379" cy="108" r="18" fill="var(--green)"/><path d="M371 108l5 5 10-11" stroke="white" stroke-width="2.5" fill="none"/></svg>
   <h2>让 DSH 自己选下一步</h2>
   <p>给出目标和轮次上限，DSH 会逐轮执行并验证结果。<br>你可以回到任意节点，沿另一条路线继续。</p></div>`
+function refineControl(s){
+  return `<div class="polish">
+    <label class="modeLabel" for="refine"><span class="orb" aria-hidden="true">∞</span>
+      <span><b>持续打磨</b><small>执行后用新会话独立复查</small></span>
+      <input type="checkbox" id="refine" role="switch" ${s.refine?'checked':''} aria-label="持续打磨"></label>
+    <div class="optAudit" ${s.refine?'':'hidden'}>
+      <div class="setting"><label for="boost">复查时增强推理</label><input type="checkbox" id="boost" role="switch" ${s.boost?'checked':''}></div>
+      <p id="refineHint">${refineHint(s.limit,s.boost)}</p>
+    </div></div>`
+}
+function refineHint(limit,boost){
+  return (limit===1?'只有 1 轮可执行任务，提交成果后需手动复查。':'复查和修正都计入总轮次，达到上限即停。')+
+    (boost?'复查尝试使用模型最高推理档，可能增加耗时和用量。':'')
+}
+function auditPanel(n){
+  if(n.stage!=='audit')return ''
+  const checks=n.checks||[],passed=checks.filter(c=>c.passed).length
+  return `<div class="auditBox"><div class="line"><b>独立复查</b><span>${checks.length?passed+' / '+checks.length+' 项通过':n.state==='pending'?'检查中':'无完整清单'}</span></div>
+    <p class="muted">全新会话 · ${n.effort?'推理档位 '+esc(n.effort):'单独核验交付成果'}</p>
+    ${checks.map((c,i)=>`<div class="criterion ${c.passed?'pass':'fail'}"><span>${c.passed?'✓':'!'}</span><div>
+      <b>${esc(c.item||'验收项 '+(i+1))}</b><p>${esc(c.observed||'缺少观测记录')}</p></div></div>`).join('')}
+    <button class="link" data-node="${esc(n.parent)}">${icon('back',13)}查看对应的执行成果</button></div>`
+}
+function nodeLabel(n,state,reviewed){
+  if(n.stage==='brief'&&state==='pending')return '提炼目标'
+  if(state==='candidate')return reviewed?'已提交':'待复查'
+  if(n.stage==='audit'){
+    if(state==='pending')return '独立复查中'
+    if(state==='done')return '复查通过'
+    if(state==='changes')return '待修正'
+  }
+  if(n.stage==='repair'&&state==='pending')return '修正复测'
+  return labels[state]||'记录'
+}
+
 function settings(s,disable=false){
   return `<fieldset class="prefs" ${disable?'disabled':''}>
+    ${refineControl(s)}
     <div class="setting"><label for="rounds">每批轮次</label><div class="count">
     ${btn('dec','minus','减少一轮','small')}<input id="rounds" aria-label="每批轮次" type="number" min="1" max="100" step="1" value="${s.limit}">${btn('inc','plus','增加一轮','small')}</div></div>
     <div class="setting"><label for="auto">效果不佳时自动换向</label><input type="checkbox" role="switch" id="auto" ${s.auto?'checked':''}></div>
@@ -74,7 +111,7 @@ function mount(ctx){
   entry.id='wayfinder-entry';entry.type='button';entry.title='方向树 · 自主推进项目（Alt + Shift + D）'
   let pid='',pick='',creating=false,zoom=1,x=0,y=0,tree,fitNext=false,follow=true,toastTimer,drag,unmounted=false
   let hidden=new Set(),lastFocus=null,draft='',quick='',tabSource='',prefsDraft={limit:4,auto:true,threshold:60},manualView=false
-  let criteria='',hits=[],newSearch=false
+  let criteria='',hits=[],newSearch=false,derive=false
   const api=new Pilot(ctx,diskBridge(),update,notify)
   const project=()=>api.db.projects.find(p=>p.id===pid)
   function notify(msg){
@@ -94,10 +131,13 @@ function mount(ctx){
     const dark=document.body.hasAttribute('data-ds-dark-theme')
     page.classList.toggle('dark',dark)
     const run=api.job&&api.job.id===project()?.id
-    const mode=String(dark)+'-'+String(run)+'-'+!!pill
+    const current=project()
+    const working=current?.run?.active&&byId(current,current.run.active)
+    const action=run?(api.job.pause?'暂停中':working?.stage==='brief'?'提炼中':working?.stage==='audit'?'复查中':working?.stage==='repair'?'修正中':'推进中'):'方向树'
+    const mode=String(dark)+'-'+action+'-'+!!pill
     if(entry.dataset.mode===mode)return
     entry.dataset.mode=mode
-    entry.innerHTML=icon('tree',14)+'<span>'+(run?'推进中':'方向树')+'</span>'
+    entry.innerHTML=icon('tree',14)+'<span>'+action+'</span>'
     entry.style.cssText='-webkit-app-region:no-drag;display:inline-flex;gap:5px;align-items:center;justify-content:center;cursor:pointer;font:600 12px/1.2 "Segoe UI","Microsoft YaHei",sans-serif;white-space:nowrap;padding:6px 10px;min-height:27px;border:0;border-radius:10px;'+
       (run?'background:#087b68;color:white;':dark?'background:#143a36;color:#9ce5d1;':'background:#e1f4ee;color:#096654;')+
       (pill?'flex:none;':'position:fixed;z-index:199;right:clamp(154px,17vw,280px);top:calc(var(--dsh-frame-chrome-top,var(--dsh-frame-top-clearance,0px)) + 12px);box-shadow:0 2px 9px #11282622;border:1px solid #93bfad80;')
@@ -169,15 +209,17 @@ function mount(ctx){
     }
     const current=byId(p,pick)||rootOf(p);pick=current.id
     const r=p.run,active=job?.id===p.id
+    const live=byId(p,r?.active)
+    const stageTitle=active&&live?.stage==='audit'?'复查中':active&&live?.stage==='repair'?'修正中':!active&&r?.phase==='limit'&&r.plan?.stage==='audit'?'待复查':''
     const phase=active?(job.pause?'paused':'running'):r?.active?'review':r?.phase==='running'?'paused':r?.phase||'ready'
-    $('#legend').innerHTML=`<div class="status ${phase}"><i></i>${active&&job.pause?(job.stop?'停止中':'本轮后暂停'):labels[phase]||'待开始'}</div><span>${r?`本批 ${r.used} / ${r.limit} 轮`:p.limit+' 轮上限'}</span><span>${p.nodes.length-1} 次尝试</span>`
+    $('#legend').innerHTML=`<div class="status ${phase}"><i></i>${active&&job.pause?(job.stop?'停止中':'本轮后暂停'):stageTitle||labels[phase]||'待开始'}</div><span>${r?`本批 ${r.used} / ${r.limit} 轮`:p.limit+' 轮上限'}</span>${r?.refine?'<span class="polishLabel">∞ 持续打磨</span>':'<span>'+(p.nodes.length-1)+' 次尝试</span>'}`
     if(!$('#finder').hidden)searchState()
     draw(p)
     details(p,current,active)
     if(fitNext){fitNext=false;requestAnimationFrame(()=>{if(tree&&!page.hidden){fit();if(zoom<.60){zoom=.86;center(true)}}})}
   }
   function settingsValue(){
-    return {limit:fitNumber($('#rounds')?.value,4,1,100),auto:!!$('#auto')?.checked,threshold:fitNumber($('#threshold')?.value,60,0,100)}
+    return {refine:!!$('#refine')?.checked,boost:!!$('#boost')?.checked,limit:fitNumber($('#rounds')?.value,4,1,100),auto:!!$('#auto')?.checked,threshold:fitNumber($('#threshold')?.value,60,0,100)}
   }
   function form(){
     const main=api.current(),w=ctx.workspaces.list.getSnapshot().items||[]
@@ -187,10 +229,12 @@ function mount(ctx){
       ['local',main?.cwd?'新会话 · '+main.cwd:'新会话 · 当前默认目录'],...w.filter(x=>x.path).map(x=>['ws:'+x.workspaceId,x.title+' · '+x.path])]
     const origin=tabSource&&opts.some(o=>o[0]===tabSource)?tabSource:first
     panel.innerHTML=`<div class="scroll start"><div class="eyebrow">${icon('target',15)} 新建项目</div><h2>设定目标</h2>
+      <div class="deriveRow" hidden><label for="derive">从当前对话提炼目标</label><input type="checkbox" role="switch" id="derive" aria-label="从当前对话提炼目标" ${derive?'checked':''}></div>
+      <p class="muted" id="deriveHint" hidden>第一轮只提炼目标并计入总轮数。明确有未完成任务才会继续，闲聊或不确定时暂停。</p>
       <label for="goal">你希望最终交付什么？</label>
-      <textarea id="goal" rows="5" maxlength="3000" placeholder="例如，优化本地网页加载速度。实测首屏小于 2 秒，保留现有功能，并附测试结果。">${esc(draft)}</textarea>
+      <textarea id="goal" rows="3" maxlength="3000" placeholder="例如，优化本地网页加载速度。实测首屏小于 2 秒，保留现有功能，并附测试结果。">${esc(draft)}</textarea>
       <label for="criteria">验收标准 <small>选填</small></label>
-      <textarea id="criteria" rows="2" maxlength="1200" placeholder="例如，原有测试全部通过，附 3 次实测数据。">${esc(criteria)}</textarea>
+      <textarea id="criteria" rows="2" maxlength="1200" placeholder="一行一项。留空可让 DSH 拟定验收要点。">${esc(criteria)}</textarea>
       <label for="source">开始位置</label><select id="source">${opts.map(([k,v])=>`<option value="${esc(k)}" ${origin===k?'selected':''}>${esc(v)}</option>`).join('')}</select>
       <p class="muted" id="sourceHint"></p>
       <div class="block"><h3>自动推进设置</h3>${settings(prefsDraft)}
@@ -204,6 +248,17 @@ function mount(ctx){
   function refreshSource(){
     const {main,w}=panel._context
     const src=$('#source').value
+    const fromChat=src==='source'
+    $('.deriveRow').hidden=!fromChat
+    if(!fromChat){derive=false;$('#derive').checked=false}
+    $('#deriveHint').hidden=!derive
+    $('#goal').hidden=derive
+    $('label[for="goal"]').hidden=derive
+    if(derive){
+      $('#refine').checked=true
+      changedSettings()
+    }
+    $('#refine').disabled=derive
     $('#sourceHint').textContent=src==='source'?'复制到最后一个已结束的轮次，保留原会话。':(src==='local'?main?.cwd:w.find(q=>'ws:'+q.workspaceId===src)?.path)||'使用 DSH 默认位置。'
   }
   function details(p,n,active){
@@ -215,6 +270,7 @@ function mount(ctx){
     const note=(!active&&r?.active)?'上次运行未收尾。同步只读取原会话，不会重复发送。':n.id===p.focus?r?.notice:''
     const section=(title,text)=>text?`<h4>${title}</h4><p class="copy">${esc(text)}</p>`:''
     const resume=!active&&r&&!r.active&&r.plan&&r.used<r.limit&&['paused','running','error','blocked'].includes(r.phase)
+    const canAudit=!active&&!r?.active&&can&&!root&&!p.derive&&!['audit','brief'].includes(n.stage)&&n.state!=='blocked'
     const earlier=p.nodes.some(a=>a.parent===n.id)
     const scrolling=panel.dataset.node===n.id?panel.querySelector('.scroll')?.scrollTop||0:0
     panel.dataset.node=n.id
@@ -224,18 +280,22 @@ function mount(ctx){
       <h2>${esc(root?p.goal:n.direction)}</h2>
       <div class="line">${n.sid?`<button class="link" data-act="open">查看 DSH 对话 ${icon('up',13)}</button>`:''}
       ${!root?`<button class="link" data-act="markdown" title="仅导出从起点到当前节点的 Markdown 记录">${icon('paper',14)}导出此路线</button>`:''}</div>
-      ${n.budget?`<p class="muted">所在批次第 ${Number(n.ordinal)} / ${Number(n.budget)} 轮</p>`:''}
+      ${n.budget?`<p class="muted">${stageLabel(n)} · 所在批次第 ${Number(n.ordinal)} / ${Number(n.budget)} 轮</p>`:''}
       ${p.criteria?(root?section('验收标准',p.criteria):`<details><summary>验收标准</summary><p class="copy">${esc(p.criteria)}</p></details>`):''}
       ${root?`<p class="muted">${esc(n.summary||'从这个目标出发，保留每次尝试。')}</p><div class="folder">${icon('folder',14)}<span>${esc(p.cwd||'DSH 默认工作目录')}</span></div>`:''}
-      ${n.score!=null?`<div class="rating ${n.state}"><span>本轮自评</span><div class="meter"><i style="width:${fitNumber(n.score,0,0,100)}%"></i></div><strong>${fitNumber(n.score,0,0,100)}</strong><small>/ 100</small></div>`:''}
-      ${!root?section('执行结果',n.summary)+section('验证依据',n.evidence)+section('选择理由',n.reason)+section('原定方向',n.requested!==n.direction?n.requested:''):''}
+      ${auditPanel(n)}
+      ${!p.criteria&&n.acceptance?section('DSH 拟定的验收要点',n.acceptance):''}
+      ${n.artifact?`<details><summary>交付材料</summary><p class="copy">${esc(n.artifact)}</p></details>`:''}
+      ${n.score!=null?`<div class="rating ${n.state}"><span>${n.stage==='audit'?'复查评分':'本轮自评'}</span><div class="meter"><i style="width:${fitNumber(n.score,0,0,100)}%"></i></div><strong>${fitNumber(n.score,0,0,100)}</strong><small>/ 100</small></div>`:''}
+      ${!root?section(n.stage==='audit'?'复查结论':'执行结果',n.summary)+section('验证依据',n.evidence)+section('选择理由',n.reason)+section('原定方向',n.requested!==n.direction?n.requested:''):''}
       ${n.switchReason?`<p class="pivotnote">${icon('fork')} ${esc(n.switchReason)}</p>`:''}
       ${n.pivotFrom?`<button class="link" data-node="${esc(n.pivotFrom)}">${icon('back',14)} 查看换向前的尝试</button>`:''}
       ${note&&(!active||recent?.id===n.id)?`<p class="note">${esc(note)}</p>`:''}
       ${active&&recent?`<button class="secondary" data-act="live">${icon('up')} 查看运行与授权请求</button><p class="muted">返回对话后会继续推进。请保持 DSH 窗口开启。</p>`:''}
-      ${!active&&!r?.active&&can?`<div class="block"><h3>${earlier?'从这里另开路线':'下一步方向'}</h3>
+      ${canAudit&&n.state!=='candidate'?`<button class="link auditOnce" data-act="audit" ${locked?'disabled':''}>${icon('check',14)}单独复查此成果 · 1 轮</button>`:''}
+      ${!active&&!r?.active&&can?`<div class="block" ${p.derive?'hidden':''}><h3>${earlier?'从这里另开路线':'下一步方向'}</h3>
       ${suggest}<textarea maxlength="600" id="step" rows="2" placeholder="留空让 DSH 选择，或输入新方向">${esc(quick)}</textarea>
-      <p class="muted">新分支继承此处的对话，磁盘文件不会回滚。</p></div>`:''}
+      <p class="muted">${n.stage==='audit'?'将从对应的执行对话分叉，并带上复查反馈。':'新分支继承此处的对话，磁盘文件不会回滚。'}</p></div>`:''}
       ${!active&&!can&&!r?.active?`<button data-node="${esc(n.parent)}" class="secondary">${icon('back')}回到上个节点</button>`:''}
       ${!active&&!r?.active?`<div class="block"><div class="line"><h3>下批设置</h3><button class="link" data-act="save">保存设置</button></div>${settings(p,locked)}</div>`:''}
       </div>
@@ -243,7 +303,8 @@ function mount(ctx){
       ${active?`<div class="inline"><button class="secondary" data-act="pause" ${job.pause?'disabled':''}>${icon('pause')}本轮后暂停</button><button data-act="stop" class="danger" ${job.stop?'disabled':''}>${icon('stop',14)}停止</button></div>`:
         r?.active?`<button class="primary" data-act="sync">${icon('reset')}同步结果</button>`:
         `${resume?`<button data-act="resume" class="secondary">${icon('run')}继续原批次 · 余 ${r.limit-r.used} 轮</button>`:''}
-         ${can?`<button class="primary" data-act="start">${icon(earlier?'fork':'run')}<span>${earlier?'从此分支':root?'开始推进':'从此推进'}</span> · <span id="budget">${p.limit}</span> 轮</button>`:''}
+         ${canAudit&&n.state==='candidate'?`<button class="secondary auditOnce" data-act="audit">${earlier?'再次独立复查':'新会话独立复查'} · 1 轮</button>`:''}
+         ${can?`<button class="primary" data-act="start">${icon(earlier?'fork':'run')}<span>${p.derive?'提炼目标并推进':n.state==='changes'?'按复查意见修正':earlier?'从此分支':root?'开始推进':'从此推进'}</span> · <span id="budget">${p.limit}</span> 轮</button>`:''}
          ${planned&&r.phase==='limit'?'<button class="link" data-act="retry-pivot">按建议从上个节点换向</button>':''}`}
       </footer>`
     panel.querySelector('.scroll').scrollTop=scrolling
@@ -258,17 +319,19 @@ function mount(ctx){
       const z=tree.pos.get(n.id),par=tree.pos.get(n.parent)
       if(par){
         const X=par.x+244,Y=par.y+70
-        lines.push(`<path d="M${X} ${Y} C${X+32} ${Y} ${z.x-32} ${z.y+70} ${z.x} ${z.y+70}" class="${path.has(n.id)?'on':''} ${n.pivotFrom?'switched':''}"/>`)
+        if(z.under)lines.push(`<path class="inspect" d="M${par.x+122} ${par.y+141} v42"/>`)
+        else lines.push(`<path d="M${X} ${Y} C${X+32} ${Y} ${z.x-32} ${z.y+70} ${z.x} ${z.y+70}" class="${path.has(n.id)?'on':''} ${n.pivotFrom?'switched':''}"/>`)
       }
       const kids=tree.children.get(n.id).length
       const state=n.state==='pending'&&!api.job?'review':n.state
+      const tagText=nodeLabel(n,state,tree.children.get(n.id).some(c=>c.stage==='audit'))
       const summary=i?n.summary||n.reason||(state==='pending'?'正在处理，等待本轮结果…':'等待同步结果'):p.criteria||n.summary||p.cwd||'独立会话'
-      cards.push(`<div class="item ${esc(state)} ${n.id===pick?'selected':''} ${path.has(n.id)?'lineage':''} ${matches.has(n.id)?'match':''}" style="transform:translate(${z.x}px,${z.y}px)">
+      cards.push(`<div class="item ${n.stage==='audit'?'audit':''} ${esc(state)} ${n.id===pick?'selected':''} ${path.has(n.id)?'lineage':''} ${matches.has(n.id)?'match':''}" style="transform:translate(${z.x}px,${z.y}px)">
         <button data-node="${esc(n.id)}" class="card" aria-pressed="${n.id===pick}">
-        <div class="line"><span class="tag">${icon(i?(n.state==='done'?'check':n.pivotFrom?'fork':'clock'):'target',13)}${i?' #'+String(i).padStart(2,'0')+' · ':''}${esc(labels[state]||'记录')}</span>
+        <div class="line"><span class="tag">${icon(i?(n.state==='done'?'check':n.pivotFrom?'fork':'clock'):'target',13)}${i?' #'+String(i).padStart(2,'0')+' · ':''}${esc(tagText)}</span>
         <small>${n.score==null?dt(n.at):esc(n.score)+' 分'}</small></div>
         <b>${esc(n.direction)}</b><span class="summary">${esc(summary)}</span></button>
-        ${kids?`<button class="collapse" data-fold="${esc(n.id)}" title="${hidden.has(n.id)?'展开':'折叠'}后续节点">${hidden.has(n.id)?'+':kids>1?kids:'−'}</button>`:''}</div>`)
+        ${kids?`<button class="collapse ${z.paired?'paired':''}" data-fold="${esc(n.id)}" title="${hidden.has(n.id)?'展开':'折叠'}后续节点">${hidden.has(n.id)?'+':kids>1?kids:'−'}</button>`:''}</div>`)
     }
     layer.style.width=tree.w+'px';layer.style.height=tree.h+'px'
     layer.innerHTML=`<svg class="edges" width="${tree.w}" height="${tree.h}">${lines.join('')}</svg>`+cards.join('')
@@ -335,9 +398,9 @@ function mount(ctx){
     const {main,space,w}=panel._context
     const key=$('#source').value
     const ws=key.startsWith('ws:')?w.find(q=>q.workspaceId===key.slice(3)):space
-    const p=await api.add({goal:$('#goal').value,criteria:$('#criteria').value,source:key==='source'?main?.id:null,cwd:ws?.path||main?.cwd,
+    const p=await api.add({derive:derive&&key==='source',goal:$('#goal').value,criteria:$('#criteria').value,source:key==='source'?main?.id:null,cwd:ws?.path||main?.cwd,
       workspace:ws?.workspaceId,...settingsValue()})
-    draft='';criteria='';tabSource='';switchProject(p)
+    draft='';criteria='';derive=false;tabSource='';switchProject(p)
     if(run)await api.start(p,{base:p.focus})
   }
   async function click(e){
@@ -378,7 +441,13 @@ function mount(ctx){
       case 'pause':return api.pause()
       case 'stop':return api.pause(true)
       case 'sync':return api.reconcile(p)
-      case 'save':await api.setPrefs(p,settingsValue());notify('下批轮次和换向设置已保存。');break
+      case 'save':await api.setPrefs(p,settingsValue());notify('下批设置已保存。');break
+      case 'audit':{
+        if(api.job)return
+        Object.assign(p,settingsValue())
+        follow=true;quick=''
+        return api.start(p,{base:pick,auditOnly:true})
+      }
       case 'resume':follow=true;quick='';return api.start(p,{resume:true})
       case 'retry-pivot':case 'start':{
         const opts=key==='retry-pivot'?{...p.run.plan}:{base:pick,step:quick}
@@ -391,16 +460,19 @@ function mount(ctx){
   function changedSettings(){
     $('#val').textContent=$('#threshold').value
     $('.threshold').hidden=!$('#auto').checked
+    $('.optAudit').hidden=!$('#refine').checked
+    $('#refineHint').textContent=refineHint(settingsValue().limit,$('#boost').checked)
     if($('#budget'))$('#budget').textContent=settingsValue().limit
     if(creating)prefsDraft=settingsValue()
   }
   dom.addEventListener('click',e=>act(()=>click(e)))
   dom.addEventListener('input',e=>{
+    if(e.target.id==='derive'){derive=e.target.checked;refreshSource()}
     if(e.target.id==='goal')draft=e.target.value
     if(e.target.id==='criteria')criteria=e.target.value
     if(e.target.id==='query'){newSearch=true;searchState();if(project())draw(project())}
     if(e.target.id==='step')quick=e.target.value
-    if(['threshold','auto','rounds'].includes(e.target.id))changedSettings()
+    if(['threshold','auto','rounds','refine','boost'].includes(e.target.id))changedSettings()
   })
   dom.addEventListener('change',e=>{
     if(e.target.id==='projects')switchProject(api.db.projects.find(p=>p.id===e.target.value))

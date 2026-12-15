@@ -118,7 +118,7 @@ test('storage endpoint requires local origin and explicit client headers',async 
 test('prebuilt plugin is reproducible and has no browser runtime imports',async()=>{
   const read=path=>readFile(new URL('../'+path,import.meta.url),'utf8')
   const text=await read('client.js')
-  for(const file of ['engine','ui','trace']){
+  for(const file of ['refine','engine','ui','trace']){
     const src=await read('src/'+file+'.js')
     assert.ok(text.includes(src.replace(/^import .+$/gm,'').replace(/^export \{.+$/gm,'').replace(/^export /gm,'')))
   }

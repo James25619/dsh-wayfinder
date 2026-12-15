@@ -1,6 +1,6 @@
 import {readFile, writeFile} from 'node:fs/promises'
 const read = file => readFile(new URL(file,import.meta.url),'utf8')
-const source = await Promise.all(['src/engine.js','src/trace.js','src/ui.js'].map(read))
+const source = await Promise.all(['src/refine.js','src/engine.js','src/trace.js','src/ui.js'].map(read))
 const client = `// Generated locally by build.mjs. No browser dependencies.
 window.__ModuleLoader__.load({
   id: 'dsh-wayfinder',

@@ -7,22 +7,26 @@ export const inject = ['webServer']
 const MAX_BYTES = 16 * 1024 * 1024
 const failure = (status, message) => Object.assign(new Error(message),{status})
 const validID = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(id)
-const nodeStates=new Set(['root','pending','progress','done','blocked','pivot','unrated','error','stopped'])
+const nodeStates=new Set(['root','pending','progress','done','blocked','pivot','unrated','error','stopped','candidate','changes'])
 const runStates=new Set(['running','paused','stopped','done','limit','blocked','error'])
 const validNumber=(n,min,max)=>Number.isInteger(n)&&n>=min&&n<=max
-const validPrefs=p=>validNumber(p.limit,1,100)&&validNumber(p.threshold,0,100)&&typeof p.auto==='boolean'
+const validPrefs=p=>validNumber(p.limit,1,100)&&validNumber(p.threshold,0,100)&&typeof p.auto==='boolean'&&
+  [p.refine,p.boost].every(flag=>flag===undefined||typeof flag==='boolean')
 function validate(db) {
   const fail = () => { throw failure(422,'方向树数据格式异常，原文件未覆盖。') }
   if (db?.schema!==1 || !Number.isSafeInteger(db.rev) || db.rev<0 || !Array.isArray(db.projects)) fail()
   const ids=new Set()
   for (const p of db.projects) {
-    if (!validID(p?.id)||ids.has(p.id)||typeof p.goal!=='string'||!p.goal.trim()||!Array.isArray(p.nodes)||!p.nodes.length||
+    if ((p?.derive!==undefined&&typeof p.derive!=='boolean')||!validID(p?.id)||ids.has(p.id)||typeof p.goal!=='string'||!p.goal.trim()||!Array.isArray(p.nodes)||!p.nodes.length||
         !validPrefs(p)||p.goal.length>3000||(p.criteria!=null&&(typeof p.criteria!=='string'||p.criteria.length>1200))) fail()
     ids.add(p.id)
     const nodes=new Set()
     for(const n of p.nodes) {
       if(!validID(n?.id)||nodes.has(n.id)||typeof n.direction!=='string'||!nodeStates.has(n.state)||
          (n.state==='root')!==(nodes.size===0)||(n.pivotFrom!=null&&!nodes.has(n.pivotFrom))||
+         (n.stage!=null&&!['work','audit','repair','brief'].includes(n.stage))||
+         (n.forkSeq!=null&&(n.parent!==null||!Number.isSafeInteger(n.forkSeq)||!Number.isSafeInteger(n.seq)||n.forkSeq<n.seq))||
+         (n.checks!=null&&(!Array.isArray(n.checks)||n.checks.length>13||n.checks.some(c=>!c||typeof c.observed!=='string'||typeof c.passed!=='boolean')))||
          (n.score!=null&&!validNumber(n.score,0,100))||
          (n.alternatives!=null&&(!Array.isArray(n.alternatives)||n.alternatives.some(a=>typeof a!=='string')))||
          (nodes.size===0?n.parent!==null:!nodes.has(n.parent))||
@@ -32,7 +36,8 @@ function validate(db) {
     if(!nodes.has(p.focus))fail()
     const r=p.run
     if(r!=null&&(!validID(r.id)||!validPrefs(r)||!validNumber(r.used,0,r.limit)||!runStates.has(r.phase)||
-      (r.active!=null&&!nodes.has(r.active))||(r.plan!=null&&!nodes.has(r.plan.base))))fail()
+      (r.active!=null&&!nodes.has(r.active))||(r.plan!=null&&!nodes.has(r.plan.base))||
+      (r.plan?.stage!=null&&!['work','audit','repair','brief'].includes(r.plan.stage))))fail()
   }
   return db
 }
@@ -64,7 +69,7 @@ export class GraphStore {
     const foreign=this.owner && this.owner!==owner
     if(op==='read') return {db:await this.read(),busy:!!foreign}
     if(foreign) throw failure(409,'另一窗口正在推进，结束后请点击刷新。')
-    if(op==='release') {this.owner=null;return {ok:true}}
+    if(op==='release') {this.owner=null;this.audit=null;return {ok:true}}
     if(op==='pulse'||op==='claim'){
       if(op==='pulse'&&this.owner!==owner) throw failure(409,'窗口已失去执行权，请刷新核对进度。')
       this.owner=owner; this.expires=now+100000
@@ -86,6 +91,9 @@ export class GraphStore {
       const fd=await open(temp,'wx',0o600)
       try{await fd.writeFile(payload);await fd.sync()}finally{await fd.close()}
       await rename(temp,this.file)
+      const live=db.projects.find(p=>p.run?.active&&p.run.refine&&p.run.boost)
+      const audit=live?.nodes.find(n=>n.id===live.run.active&&n.stage==='audit'&&n.state==='pending')
+      this.audit=audit?{id:audit.id,sid:audit.sid,owner}:null
       if(this.owner===owner)this.expires=this.now()+100000
       return {rev:current.rev+1}
     }finally{
@@ -95,8 +103,72 @@ export class GraphStore {
   }
 }
 
+// Override requests only for an explicitly armed, newly created audit session.
+// The normal client selectModel command also saves a global default in older DSH.
+export function reviewEffort(ctx,store){
+  if(typeof ctx.on!=='function'||typeof ctx.get!=='function')return
+  const active=new Map()
+  const service=key=>{try{return ctx.get(key)}catch{return undefined}}
+  const rank=['off','none','minimal','low','medium','high','xhigh','max']
+  function restore(rec){
+    active.delete(rec.agent.id)
+    if(!rec.changed||rec.manual||!rec.previous)return
+    try{
+      const current=rec.current()
+      if(current?.provider===rec.previous.provider&&current.model===rec.previous.model&&current.reasoningEffort===rec.target)rec.select(rec.previous)
+    }catch{ctx.logger?.warn?.('方向树无法恢复复查会话的推理档位，请检查该会话。')}
+  }
+  ctx.on('agent/pre-step',async({agent,messages,turn},next)=>{
+    const ticket=store.audit
+    if(ticket&&ticket.sid===agent?.id&&store.owner===ticket.owner&&store.expires>store.now()&&
+        messages?.some(m=>m.content?.some?.(part=>part?.type==='text'&&part.text?.startsWith('[方向树/'+ticket.id+']\n独立复查')))){
+      store.audit=null
+      const native=agent.model
+      const controller=service('sessionController')?.agents
+      if(native?.current&&native?.select){
+        active.set(agent.id,{agent,turn,current:()=>native.current(),select:value=>native.select(value)})
+      }else if(controller?.selectionFor&&controller?.selectForNextRequest){
+        active.set(agent.id,{agent,turn,current:()=>controller.selectionFor(agent).current,
+          select:value=>controller.selectForNextRequest(agent,value)})
+      }
+    }
+    return next()
+  },{prepend:true})
+  ctx.on('agent/request',async({agent,turn,signal},next)=>{
+    const config=await next()
+    const rec=active.get(agent?.id)
+    if(!rec||rec.agent!==agent||rec.turn!==turn||rec.manual||signal?.aborted)return config
+    try{
+      if(!rec.checked){
+        rec.checked=true
+        const prior=rec.current()
+        if(!prior||prior.provider!==config.provider||prior.model!==config.model)return config
+        const info=await service('llm')?.resolveModelInfo?.(config.provider,config.model)
+        const ids=info?.reasoning?.efforts?.map(item=>item.id)
+        const target=rank.findLast(id=>ids?.includes(id)&&rank.indexOf(id)>=rank.indexOf('high'))
+        const current=config.reasoningEffort??info?.reasoning?.defaultEffort
+        if(!target||current!=null&&(!rank.includes(current)||rank.indexOf(target)<=rank.indexOf(current)))return config
+        rec.previous={provider:prior.provider,model:prior.model,...(prior.reasoningEffort==null?{}:{reasoningEffort:prior.reasoningEffort})}
+        rec.target=target
+      }
+      if(!rec.target||rec.manual||active.get(agent.id)!==rec||signal?.aborted||
+         rec.previous.provider!==config.provider||rec.previous.model!==config.model)return config
+      return {...config,reasoningEffort:rec.target}
+    }catch{return config}
+  },{prepend:true})
+  ctx.on('session/event',(session,event)=>{
+    const rec=active.get(session.id)
+    if(!rec||rec.agent.session!==session)return
+    if(event.type==='model/selection')rec.manual=true
+    if(event.type==='request/header'&&event.data?.header?.config?.reasoningEffort===rec.target)rec.changed=true
+    if(event.type==='turn/end')queueMicrotask(()=>{if(active.get(session.id)===rec)restore(rec)})
+  })
+  ctx.on('agent/disposed',({agent}={})=>{if(agent)active.delete(agent.id)})
+  ctx.effect(()=>()=>{for(const rec of active.values())restore(rec)},'wayfinder: restore review effort')
+}
 export function apply(ctx,config) {
   const store=new GraphStore(config.dataFile)
+  reviewEffort(ctx,store)
   const handler=async (req,res)=>{
     const send=(code,body)=>{
       res.writeHead(code,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'})
